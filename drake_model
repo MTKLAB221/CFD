@@ -1,0 +1,722 @@
+%% ================================================================
+%%  TWO-LANE DRAKE TRAFFIC FLOW MODEL — u_max = 130 veh/km
+%%  Complete MATLAB Implementation (Empirically Realistic Jam Density)
+%%
+%%  Matches exactly the numerical results in:
+%%    "Two-Lane Drake Traffic Flow Model: Numerical Solution
+%%     with u_{k,max} = 130 veh/km"
+%%
+%%  Schemes implemented:
+%%    Upwind | Lax-Friedrichs | Lax-Wendroff | Godunov |
+%%    MUSCL  | WENO5          | Hybrid MUSCL-WENO
+%%
+%%  Test cases:
+%%    A: Main simulation  (Nx=1000, T=90s, sinusoidal IC)
+%%    B: Convergence      (periodic, no source, T=0.5s)
+%%    C: Riemann shock    (uL=20, uR=70 veh/km)
+%%    D: Riemann rarefaction (uL=70, uR=20 veh/km)
+%%    E: LW Gibbs oscillation analysis
+%%
+%%  Run: Execute this file directly in MATLAB (R2019b or later).
+%% ================================================================
+clear; clc; close all;
+
+%% ================================================================
+%% 1.  PARAMETERS  (u_max = 130 veh/km)
+%% ================================================================
+p.v1max = 0.0167;    % km/s  free-flow speed (= 60 km/h)
+p.v2max = 0.0167;
+p.u1max = 130.0;     % veh/km  ← empirically realistic jam density
+p.u2max = 130.0;
+p.a1    = 1.0;       % Drake alpha
+p.a2    = 1.0;
+p.m1    = 2.0;       % Drake exponent
+p.m2    = 2.0;
+p.T21   = 0.05;      % s^-1  lane 1->2 rate
+p.T12   = 0.075;     % s^-1  lane 2->1 rate
+
+% Derived quantities
+p.u1s   = p.u1max * (1/(p.a1*p.m1))^(1/p.m1);   % sonic density
+p.u2s   = p.u2max * (1/(p.a2*p.m2))^(1/p.m2);
+p.u1star= p.u1max * ((2*p.m1-1)/(p.a1*p.m1))^(1/p.m1);
+p.qmax  = p.v1max * p.u1s * exp(-1/p.m1);
+
+% Riemann Test C: uL=20, uR=70 (both < u1s=91.92)
+p.uL_C  = 20.0;
+p.uR_C  = 70.0;
+p.sRH   = p.v1max*(p.uR_C*exp(-p.a1*(p.uR_C/p.u1max)^p.m1) - ...
+                   p.uL_C*exp(-p.a1*(p.uL_C/p.u1max)^p.m1)) / (p.uR_C-p.uL_C);
+
+fprintf('=== Parameters (u_max = %.0f veh/km) ===\n', p.u1max);
+fprintf('  Sonic density:   u_s  = %.3f veh/km\n', p.u1s);
+fprintf('  Inflection:      u*   = %.3f veh/km  (> u_max: concave)\n', p.u1star);
+fprintf('  Capacity flux:   qmax = %.6f veh/s\n', p.qmax);
+fprintf('  RH shock speed:  sRH  = %.6f km/s  (uL=%g, uR=%g)\n', p.sRH, p.uL_C, p.uR_C);
+fprintf('  Equil ratio:     T12/T21 = %.2f\n', p.T12/p.T21);
+fprintf('  All IC/BC densities < u_s = %.2f (well-posedness satisfied)\n\n', p.u1s);
+
+a_dom = 0.0;  b_dom = 10.0;
+
+%% ================================================================
+%% 2.  FLUX AND HELPER FUNCTIONS
+%% ================================================================
+function q = flux1(u, p)
+    q = p.v1max .* u .* exp(-p.a1 .* (u/p.u1max).^p.m1);
+end
+function q = flux2(u, p)
+    q = p.v2max .* u .* exp(-p.a2 .* (u/p.u2max).^p.m2);
+end
+function dq = dflux1(u, p)
+    xi = p.a1.*p.m1.*(u/p.u1max).^p.m1;
+    dq = p.v1max .* exp(-p.a1.*(u/p.u1max).^p.m1) .* (1 - xi);
+end
+function dq = dflux2(u, p)
+    xi = p.a2.*p.m2.*(u/p.u2max).^p.m2;
+    dq = p.v2max .* exp(-p.a2.*(u/p.u2max).^p.m2) .* (1 - xi);
+end
+function [S1,S2] = source(u1, u2, p)
+    S1 = u2.*p.T12 - u1.*p.T21;
+    S2 = u1.*p.T21 - u2.*p.T12;
+end
+function dt = cfl_dt(u1, u2, dx, scheme, p)
+    amax = max([max(abs(dflux1(u1,p))), max(abs(dflux2(u2,p))), 1e-14]);
+    if strcmp(scheme,'WENO5') || strcmp(scheme,'Hybrid')
+        cfl = 0.38;
+    else
+        cfl = 0.88;
+    end
+    Tmin = min(1/max(p.T21,1e-12), 1/max(p.T12,1e-12));
+    dt   = min([cfl*dx/amax, 0.9*Tmin, 0.1]);
+end
+function e = ext2(u, uL, uR)
+    e = [uL, uL, u(:)', uR, uR];   % 2 ghost cells each side
+end
+function s = minmod2(a, b)
+    s = 0.5*(sign(a)+sign(b)) .* min(abs(a), abs(b));
+end
+function F = llf_flux(uL, uR, p, lane)
+    if lane==1
+        F = 0.5*(flux1(uL,p)+flux1(uR,p)) - 0.5*max(abs(dflux1(uL,p)),abs(dflux1(uR,p))).*(uR-uL);
+    else
+        F = 0.5*(flux2(uL,p)+flux2(uR,p)) - 0.5*max(abs(dflux2(uL,p)),abs(dflux2(uR,p))).*(uR-uL);
+    end
+end
+
+%% ================================================================
+%% 3.  NUMERICAL SCHEMES
+%% ================================================================
+
+%% --- UPWIND ---
+function [n1,n2] = upwind_step(u1, u2, dx, dt, bc, p)
+    e1 = ext2(u1, bc.u1L, bc.u1R);  e2 = ext2(u2, bc.u2L, bc.u2R);
+    c  = 3:length(u1)+2;
+    [S1,S2] = source(u1, u2, p);
+    n1 = e1(c) - (dt/dx)*(flux1(e1(c),p) - flux1(e1(c-1),p)) + dt.*S1;
+    n2 = e2(c) - (dt/dx)*(flux2(e2(c),p) - flux2(e2(c-1),p)) + dt.*S2;
+    n1 = max(0, min(p.u1s, n1));  n2 = max(0, min(p.u2s, n2));
+end
+
+%% --- LAX-FRIEDRICHS ---
+function [n1,n2] = lf_step(u1, u2, dx, dt, bc, p)
+    e1 = ext2(u1, bc.u1L, bc.u1R);  e2 = ext2(u2, bc.u2L, bc.u2R);
+    c  = 3:length(u1)+2;
+    [S1,S2] = source(u1, u2, p);
+    n1 = 0.5*(e1(c+1)+e1(c-1)) - (dt/(2*dx))*(flux1(e1(c+1),p)-flux1(e1(c-1),p)) + dt.*S1;
+    n2 = 0.5*(e2(c+1)+e2(c-1)) - (dt/(2*dx))*(flux2(e2(c+1),p)-flux2(e2(c-1),p)) + dt.*S2;
+    n1 = max(0, min(p.u1s, n1));  n2 = max(0, min(p.u2s, n2));
+end
+
+%% --- LAX-WENDROFF ---
+function [n1,n2] = lw_step(u1, u2, dx, dt, bc, p)
+    e1 = ext2(u1, bc.u1L, bc.u1R);  e2 = ext2(u2, bc.u2L, bc.u2R);
+    c  = 3:length(u1)+2;
+    A1p = 0.5*(e1(c+1)+e1(c)) - (dt/(2*dx))*(flux1(e1(c+1),p)-flux1(e1(c),p));
+    A1m = 0.5*(e1(c)+e1(c-1)) - (dt/(2*dx))*(flux1(e1(c),p)-flux1(e1(c-1),p));
+    A2p = 0.5*(e2(c+1)+e2(c)) - (dt/(2*dx))*(flux2(e2(c+1),p)-flux2(e2(c),p));
+    A2m = 0.5*(e2(c)+e2(c-1)) - (dt/(2*dx))*(flux2(e2(c),p)-flux2(e2(c-1),p));
+    [S1,S2] = source(u1, u2, p);
+    n1 = e1(c) - (dt/dx)*(flux1(A1p,p)-flux1(A1m,p)) + dt.*S1;
+    n2 = e2(c) - (dt/dx)*(flux2(A2p,p)-flux2(A2m,p)) + dt.*S2;
+    n1 = max(0, min(p.u1s, n1));  n2 = max(0, min(p.u2s, n2));
+end
+
+%% --- GODUNOV ---
+function F = godunov_flux(uL, uR, p, lane)
+    if lane==1, qf=@(u)flux1(u,p); us=p.u1s;
+    else,       qf=@(u)flux2(u,p); us=p.u2s; end
+    qL=qf(uL); qR=qf(uR); qs=qf(us);
+    F=zeros(size(uL));
+    fwd=uL<=uR;
+    F(fwd&uR<=us) = qL(fwd&uR<=us);
+    F(fwd&uL>=us) = qR(fwd&uL>=us);
+    F(fwd&uL<us&uR>us) = qs;
+    bwd=~fwd;
+    F(bwd&uL<=us) = qL(bwd&uL<=us);
+    F(bwd&uR>=us) = qR(bwd&uR>=us);
+    F(bwd&uR<us&uL>us) = qs;
+end
+function [n1,n2] = godunov_step(u1, u2, dx, dt, bc, p)
+    e1 = ext2(u1, bc.u1L, bc.u1R);  e2 = ext2(u2, bc.u2L, bc.u2R);
+    c  = 3:length(u1)+2;
+    F1p=godunov_flux(e1(c),e1(c+1),p,1); F1m=godunov_flux(e1(c-1),e1(c),p,1);
+    F2p=godunov_flux(e2(c),e2(c+1),p,2); F2m=godunov_flux(e2(c-1),e2(c),p,2);
+    [S1,S2]=source(u1,u2,p);
+    n1=e1(c)-(dt/dx)*(F1p-F1m)+dt.*S1; n2=e2(c)-(dt/dx)*(F2p-F2m)+dt.*S2;
+    n1=max(0,min(p.u1s,n1)); n2=max(0,min(p.u2s,n2));
+end
+
+%% --- MUSCL (SSP-RK2) ---
+function [dU1,dU2] = muscl_rhs(u1, u2, dx, bc, p)
+    e1=ext2(u1,bc.u1L,bc.u1R); e2=ext2(u2,bc.u2L,bc.u2R);
+    c=3:length(u1)+2;
+    s1  = minmod2(e1(c)-e1(c-1), e1(c+1)-e1(c));
+    s1R = minmod2(e1(c+1)-e1(c), e1(c+2)-e1(c+1));
+    s1L = minmod2(e1(c-1)-e1(c-2), e1(c)-e1(c-1));
+    s2  = minmod2(e2(c)-e2(c-1), e2(c+1)-e2(c));
+    s2R = minmod2(e2(c+1)-e2(c), e2(c+2)-e2(c+1));
+    s2L = minmod2(e2(c-1)-e2(c-2), e2(c)-e2(c-1));
+    Fp1=llf_flux(e1(c)+0.5*s1, e1(c+1)-0.5*s1R, p, 1);
+    Fm1=llf_flux(e1(c-1)+0.5*s1L, e1(c)-0.5*s1, p, 1);
+    Fp2=llf_flux(e2(c)+0.5*s2, e2(c+1)-0.5*s2R, p, 2);
+    Fm2=llf_flux(e2(c-1)+0.5*s2L, e2(c)-0.5*s2, p, 2);
+    [S1,S2]=source(u1,u2,p);
+    dU1=-(1/dx)*(Fp1-Fm1)+S1; dU2=-(1/dx)*(Fp2-Fm2)+S2;
+end
+function [n1,n2] = muscl_step(u1, u2, dx, dt, bc, p)
+    [L1,L2]=muscl_rhs(u1,u2,dx,bc,p);
+    a1=max(0,min(p.u1s,u1+dt*L1)); a2=max(0,min(p.u2s,u2+dt*L2));
+    [L1a,L2a]=muscl_rhs(a1,a2,dx,bc,p);
+    n1=max(0,min(p.u1s,0.5*u1+0.5*(a1+dt*L1a)));
+    n2=max(0,min(p.u2s,0.5*u2+0.5*(a2+dt*L2a)));
+end
+
+%% --- WENO5 (SSP-RK3) ---
+function F = weno5_iflux(u, vmax, p, lane)
+    % Vectorised WENO5 interface fluxes.
+    % u: extended array with 3 ghost left + 4 ghost right (length N+7)
+    % Returns N+1 interface fluxes.
+    EPS  = 1e-6;
+    N    = length(u) - 7;
+    if lane==1, qfun=@(v)flux1(v,p); else, qfun=@(v)flux2(v,p); end
+    qraw = qfun(u);
+    qp   = 0.5*(qraw + vmax.*u);
+    qm   = 0.5*(qraw - vmax.*u);
+    ic   = 3:N+3;    % 1-indexed; length N+1
+    % Left-biased q+
+    v0=qp(ic-2); v1=qp(ic-1); v2=qp(ic); v3=qp(ic+1); v4=qp(ic+2);
+    r0=(1/3)*v0-(7/6)*v1+(11/6)*v2;
+    r1=-(1/6)*v1+(5/6)*v2+(1/3)*v3;
+    r2=(1/3)*v2+(5/6)*v3-(1/6)*v4;
+    b0=(13/12)*(v0-2*v1+v2).^2+(1/4)*(v0-4*v1+3*v2).^2;
+    b1=(13/12)*(v1-2*v2+v3).^2+(1/4)*(v1-v3).^2;
+    b2=(13/12)*(v2-2*v3+v4).^2+(1/4)*(3*v2-4*v3+v4).^2;
+    a0_=0.1./(EPS+b0).^2; a1_=0.6./(EPS+b1).^2; a2_=0.3./(EPS+b2).^2;
+    ws=a0_+a1_+a2_;
+    qhat_p=(a0_.*r0+a1_.*r1+a2_.*r2)./ws;
+    % Right-biased q- (stencil shifted +1)
+    w0=qm(ic); w1=qm(ic+1); w2=qm(ic+2); w3=qm(ic+3); wm1=qm(ic-1);
+    s0=(11/6)*w1-(7/6)*w2+(1/3)*w3;
+    s1_=(1/3)*w0+(5/6)*w1-(1/6)*w2;
+    s2_=-(1/6)*wm1+(5/6)*w0+(1/3)*w1;
+    g0=(13/12)*(w1-2*w2+w3).^2+(1/4)*(3*w1-4*w2+w3).^2;
+    g1=(13/12)*(w0-2*w1+w2).^2+(1/4)*(w0-w2).^2;
+    g2=(13/12)*(wm1-2*w0+w1).^2+(1/4)*(wm1-4*w0+3*w1).^2;
+    d0_=0.3./(EPS+g0).^2; d1_=0.6./(EPS+g1).^2; d2_=0.1./(EPS+g2).^2;
+    ds=d0_+d1_+d2_;
+    qhat_m=(d0_.*s0+d1_.*s1_+d2_.*s2_)./ds;
+    F = qhat_p + qhat_m;
+end
+
+function [dU1,dU2] = weno5_rhs(u1, u2, dx, bc, p)
+    % Dirichlet ghost cells at left inflow; Neumann at right outflow
+    e1 = [repmat(bc.u1L,1,3), u1, repmat(u1(end),1,4)];
+    e2 = [repmat(bc.u2L,1,3), u2, repmat(u2(end),1,4)];
+    F1 = weno5_iflux(e1, p.v1max, p, 1);
+    F2 = weno5_iflux(e2, p.v2max, p, 2);
+    [S1,S2]=source(u1,u2,p);
+    dU1=-(1/dx)*(F1(2:end)-F1(1:end-1))+S1;
+    dU2=-(1/dx)*(F2(2:end)-F2(1:end-1))+S2;
+end
+
+function [dU1,dU2] = weno5_rhs_periodic(u1, u2, dx, p)
+    % Periodic ghost cells for convergence test (no source)
+    N  = length(u1);
+    e1 = [u1(N-2:N), u1, u1(1:4)];
+    e2 = [u2(N-2:N), u2, u2(1:4)];
+    F1 = weno5_iflux(e1, p.v1max, p, 1);
+    F2 = weno5_iflux(e2, p.v2max, p, 2);
+    [S1,S2]=source(u1,u2,p);
+    dU1=-(1/dx)*(F1(2:end)-F1(1:end-1))+S1;
+    dU2=-(1/dx)*(F2(2:end)-F2(1:end-1))+S2;
+end
+
+function [n1,n2] = weno5_step(u1, u2, dx, dt, bc, p)
+    [L1n,L2n]=weno5_rhs(u1,u2,dx,bc,p);
+    a1=max(0,min(p.u1s,u1+dt*L1n)); a2=max(0,min(p.u2s,u2+dt*L2n));
+    [L1a,L2a]=weno5_rhs(a1,a2,dx,bc,p);
+    b1=max(0,min(p.u1s,0.75*u1+0.25*(a1+dt*L1a)));
+    b2=max(0,min(p.u2s,0.75*u2+0.25*(a2+dt*L2a)));
+    [L1b,L2b]=weno5_rhs(b1,b2,dx,bc,p);
+    n1=max(0,min(p.u1s,(1/3)*u1+(2/3)*(b1+dt*L1b)));
+    n2=max(0,min(p.u2s,(1/3)*u2+(2/3)*(b2+dt*L2b)));
+end
+
+function [n1,n2] = weno5_step_periodic(u1, u2, dx, dt, p)
+    [L1n,L2n]=weno5_rhs_periodic(u1,u2,dx,p);
+    a1=max(0,min(p.u1s,u1+dt*L1n)); a2=max(0,min(p.u2s,u2+dt*L2n));
+    [L1a,L2a]=weno5_rhs_periodic(a1,a2,dx,p);
+    b1=max(0,min(p.u1s,0.75*u1+0.25*(a1+dt*L1a)));
+    b2=max(0,min(p.u2s,0.75*u2+0.25*(a2+dt*L2a)));
+    [L1b,L2b]=weno5_rhs_periodic(b1,b2,dx,p);
+    n1=max(0,min(p.u1s,(1/3)*u1+(2/3)*(b1+dt*L1b)));
+    n2=max(0,min(p.u2s,(1/3)*u2+(2/3)*(b2+dt*L2b)));
+end
+
+%% --- HYBRID MUSCL-WENO ---
+function theta = smooth_det(u)
+    N=length(u); theta=zeros(1,N);
+    for i=2:N-1
+        theta(i)=abs(u(i+1)-2*u(i)+u(i-1))/(abs(u(i+1))+2*abs(u(i))+abs(u(i-1))+1e-8);
+    end
+    theta(1)=theta(2); theta(N)=theta(N-1);
+end
+
+function [dU1,dU2,frac] = hybrid_rhs(u1, u2, dx, bc, p, kappa)
+    if nargin<6, kappa=0.03; end
+    N=length(u1);
+    th1=smooth_det(u1); th2=smooth_det(u2);
+    Th1=zeros(1,N+1); Th2=zeros(1,N+1);
+    Th1(2:N)=max(th1(1:N-1),th1(2:N)); Th1(1)=th1(1); Th1(N+1)=th1(N);
+    Th2(2:N)=max(th2(1:N-1),th2(2:N)); Th2(1)=th2(1); Th2(N+1)=th2(N);
+    % WENO5 fluxes (Dirichlet inflow BC)
+    e1w=[repmat(bc.u1L,1,3), u1, repmat(u1(end),1,4)];
+    e2w=[repmat(bc.u2L,1,3), u2, repmat(u2(end),1,4)];
+    Fw1=weno5_iflux(e1w,p.v1max,p,1);
+    Fw2=weno5_iflux(e2w,p.v2max,p,2);
+    % MUSCL fluxes
+    e1m=ext2(u1,bc.u1L,bc.u1R); e2m=ext2(u2,bc.u2L,bc.u2R);
+    c=3:N+2;
+    s1  =minmod2(e1m(c)-e1m(c-1),e1m(c+1)-e1m(c));
+    s1R =minmod2(e1m(c+1)-e1m(c),e1m(c+2)-e1m(c+1));
+    s1L =minmod2(e1m(c-1)-e1m(c-2),e1m(c)-e1m(c-1));
+    s2  =minmod2(e2m(c)-e2m(c-1),e2m(c+1)-e2m(c));
+    s2R =minmod2(e2m(c+1)-e2m(c),e2m(c+2)-e2m(c+1));
+    s2L =minmod2(e2m(c-1)-e2m(c-2),e2m(c)-e2m(c-1));
+    Fp1=llf_flux(e1m(c)+0.5*s1,  e1m(c+1)-0.5*s1R, p, 1);
+    Fm1=llf_flux(e1m(c-1)+0.5*s1L, e1m(c)-0.5*s1,  p, 1);
+    Fp2=llf_flux(e2m(c)+0.5*s2,  e2m(c+1)-0.5*s2R, p, 2);
+    Fm2=llf_flux(e2m(c-1)+0.5*s2L, e2m(c)-0.5*s2,  p, 2);
+    Fm1f=[Fm1(1), Fp1];  Fm2f=[Fm2(1), Fp2];
+    % Hybrid selection
+    F1h=Fw1;  F1h(Th1<=kappa)=Fm1f(Th1<=kappa);
+    F2h=Fw2;  F2h(Th2<=kappa)=Fm2f(Th2<=kappa);
+    [S1,S2]=source(u1,u2,p);
+    dU1=-(1/dx)*(F1h(2:end)-F1h(1:end-1))+S1;
+    dU2=-(1/dx)*(F2h(2:end)-F2h(1:end-1))+S2;
+    frac=mean(Th1>kappa);
+end
+
+function [n1,n2,frac] = hybrid_step(u1, u2, dx, dt, bc, p, kappa)
+    if nargin<7, kappa=0.03; end
+    [L1n,L2n,fr]=hybrid_rhs(u1,u2,dx,bc,p,kappa); frac=fr;
+    a1=max(0,min(p.u1s,u1+dt*L1n)); a2=max(0,min(p.u2s,u2+dt*L2n));
+    [L1a,L2a,~]=hybrid_rhs(a1,a2,dx,bc,p,kappa);
+    b1=max(0,min(p.u1s,0.75*u1+0.25*(a1+dt*L1a)));
+    b2=max(0,min(p.u2s,0.75*u2+0.25*(a2+dt*L2a)));
+    [L1b,L2b,~]=hybrid_rhs(b1,b2,dx,bc,p,kappa);
+    n1=max(0,min(p.u1s,(1/3)*u1+(2/3)*(b1+dt*L1b)));
+    n2=max(0,min(p.u2s,(1/3)*u2+(2/3)*(b2+dt*L2b)));
+end
+
+%% ================================================================
+%% 4.  INITIAL CONDITIONS, BOUNDARY CONDITIONS, AND DISPATCHER
+%% ================================================================
+function [x,u1_0,u2_0] = make_ic(Nx, a_dom, b_dom)
+    dx = (b_dom-a_dom)/Nx;
+    x  = a_dom + (0.5:Nx-0.5)*dx;
+    % IC: u1 in [35,85], u2 in [25,55]  (both < u1s=91.92)
+    u1_0 = 25*sin(0.8*x) + 60;
+    u2_0 = 15*sin(0.8*x) + 40;
+end
+
+function bc = make_bc(t, u1_0, u2_0)
+    % Time-varying Dirichlet inflow (u1 in [40,70], u2 in [30,50])
+    bc.u1L = 15*sin(0.05*t) + 55;
+    bc.u1R = u1_0(end);
+    bc.u2L = 10*sin(0.05*t) + 40;
+    bc.u2R = u2_0(end);
+end
+
+function [u1,u2,nsteps,wfrac] = run_scheme(scheme, u1_0, u2_0, dx, T_end, ...
+                                             bc_mode, p, store_hist, is_periodic)
+    % bc_mode: 'tvbc' (time-varying), 'static' (first-step BC), 'periodic'
+    if nargin<8, store_hist=false; end
+    if nargin<9, is_periodic=false; end
+    u1=u1_0(:)'; u2=u2_0(:)'; t=0; nsteps=0; fracs=[];
+    t_h=0; u1_h={u1}; u2_h={u2};
+    while t < T_end
+        if strcmp(bc_mode,'tvbc')
+            bc = make_bc(t, u1_0, u2_0);
+        elseif strcmp(bc_mode,'periodic')
+            bc = struct('u1L',u1(end),'u1R',u1(1),'u2L',u2(end),'u2R',u2(1));
+        else
+            bc = struct('u1L',u1_0(1),'u1R',u1_0(end),'u2L',u2_0(1),'u2R',u2_0(end));
+        end
+        dt = min(cfl_dt(u1,u2,dx,scheme,p), T_end-t);
+        if strcmp(scheme,'Upwind')
+            [u1,u2] = upwind_step(u1,u2,dx,dt,bc,p);
+        elseif strcmp(scheme,'LF')
+            [u1,u2] = lf_step(u1,u2,dx,dt,bc,p);
+        elseif strcmp(scheme,'LW')
+            if is_periodic
+                % Proper 2-ghost periodic extension for LW
+                N=length(u1);
+                ep1=[u1(N-1:N),u1,u1(1:3)]; ep2=[u2(N-1:N),u2,u2(1:3)];
+                bcp=struct('u1L',ep1(2),'u1R',ep1(end-1),'u2L',ep2(2),'u2R',ep2(end-1));
+                [u1,u2]=lw_step(u1,u2,dx,dt,bcp,p);
+            else
+                [u1,u2] = lw_step(u1,u2,dx,dt,bc,p);
+            end
+        elseif strcmp(scheme,'Godunov')
+            [u1,u2] = godunov_step(u1,u2,dx,dt,bc,p);
+        elseif strcmp(scheme,'MUSCL')
+            if is_periodic
+                N=length(u1);
+                ep1=[u1(N-1:N),u1,u1(1:3)]; ep2=[u2(N-1:N),u2,u2(1:3)];
+                bcp=struct('u1L',ep1(2),'u1R',ep1(end-1),'u2L',ep2(2),'u2R',ep2(end-1));
+                [u1,u2]=muscl_step(u1,u2,dx,dt,bcp,p);
+            else
+                [u1,u2] = muscl_step(u1,u2,dx,dt,bc,p);
+            end
+        elseif strcmp(scheme,'WENO5')
+            if is_periodic
+                [u1,u2] = weno5_step_periodic(u1,u2,dx,dt,p);
+            else
+                [u1,u2] = weno5_step(u1,u2,dx,dt,bc,p);
+            end
+        elseif strcmp(scheme,'Hybrid')
+            if is_periodic
+                N=length(u1);
+                ep1=[u1(N-1:N),u1,u1(1:3)]; ep2=[u2(N-1:N),u2,u2(1:3)];
+                bcp=struct('u1L',ep1(2),'u1R',ep1(end-1),'u2L',ep2(2),'u2R',ep2(end-1));
+                [u1,u2,fr]=hybrid_step(u1,u2,dx,dt,bcp,p); fracs(end+1)=fr;
+            else
+                [u1,u2,fr]=hybrid_step(u1,u2,dx,dt,bc,p); fracs(end+1)=fr;
+            end
+        end
+        t=t+dt; nsteps=nsteps+1;
+        if store_hist && (mod(nsteps,50)==0 || t>=T_end)
+            t_h(end+1)=t; u1_h{end+1}=u1; u2_h{end+1}=u2;
+        end
+    end
+    wfrac=0;
+    if ~isempty(fracs), wfrac=mean(fracs)*100; end
+    if store_hist
+        assignin('caller','t_hist_out',t_h);
+        assignin('caller','u1_hist_out',u1_h);
+        assignin('caller','u2_hist_out',u2_h);
+    end
+end
+
+%% ================================================================
+%% 5.  TEST A: MAIN SIMULATION (Nx=1000, T=90s)
+%% ================================================================
+fprintf('=== Test A: Main simulation (Nx=1000, T=90s) ===\n');
+Nx_A = 1000; T_end_A = 90.0;
+dx_A = (b_dom-a_dom)/Nx_A;
+[x_A, u1A_0, u2A_0] = make_ic(Nx_A, a_dom, b_dom);
+
+SCHEMES = {'Upwind','LF','LW','Godunov','MUSCL','WENO5','Hybrid'};
+res_A   = struct();
+
+for k = 1:length(SCHEMES)
+    nm = SCHEMES{k};
+    fprintf('  %s... ', nm);  tic;
+    [u1f,u2f,ns,wf] = run_scheme(nm,u1A_0,u2A_0,dx_A,T_end_A,'tvbc',p);
+    v1f = p.v1max*exp(-p.a1*(u1f/p.u1max).^p.m1)*3600;
+    v2f = p.v2max*exp(-p.a2*(u2f/p.u2max).^p.m2)*3600;
+    res_A.(nm) = struct('u1',u1f,'u2',u2f,'v1',v1f,'v2',v2f,'steps',ns,'wfrac',wf);
+    fprintf('%d steps, %.2fs, WENO%%=%.1f\n', ns, toc, wf);
+end
+
+%% ================================================================
+%% 6.  TEST B: CONVERGENCE (periodic, no source, T=0.5s)
+%% ================================================================
+fprintf('\n=== Test B: Convergence study ===\n');
+T_conv = 0.5;
+grids  = [100, 200, 400, 800];
+
+% Zero source terms for convergence test
+p_ns = p;  p_ns.T21 = 0;  p_ns.T12 = 0;
+
+% Reference: WENO5 Nx=4000
+Nx_ref = 4000; dx_ref = (b_dom-a_dom)/Nx_ref;
+[x_ref,u1r0,u2r0] = make_ic(Nx_ref, a_dom, b_dom);
+fprintf('  Reference WENO5 Nx=4000... ');
+[u1_ref,u2_ref,~,~] = run_scheme('WENO5',u1r0,u2r0,dx_ref,T_conv,'periodic',p_ns,[],true);
+fprintf('done\n');
+
+conv_B = struct();
+for k = 1:length(SCHEMES)
+    nm = SCHEMES{k};
+    conv_B.(nm).e1 = zeros(1,4);
+    conv_B.(nm).e2 = zeros(1,4);
+    for gi = 1:4
+        Nx_c = grids(gi); dx_c = (b_dom-a_dom)/Nx_c;
+        [x_c,u1c0,u2c0] = make_ic(Nx_c, a_dom, b_dom);
+        fprintf('  %s Nx=%d... ', nm, Nx_c);
+        [u1c,u2c,~,~] = run_scheme(nm,u1c0,u2c0,dx_c,T_conv,'periodic',p_ns,[],true);
+        x_ref_c = a_dom + (0.5:Nx_ref-0.5)*(b_dom-a_dom)/Nx_ref;
+        u1rg = interp1(x_ref_c, u1_ref, x_c, 'linear');
+        u2rg = interp1(x_ref_c, u2_ref, x_c, 'linear');
+        conv_B.(nm).e1(gi) = mean(abs(u1c-u1rg));
+        conv_B.(nm).e2(gi) = mean(abs(u2c-u2rg));
+        fprintf('e1=%.5f\n', conv_B.(nm).e1(gi));
+    end
+end
+% Print convergence rates
+dxs = (b_dom-a_dom)./grids;
+fprintf('\nConvergence rates (lane 1, C->M | M->F | F->VF):\n');
+for k = 1:length(SCHEMES)
+    nm=SCHEMES{k}; e=conv_B.(nm).e1; r=zeros(1,3);
+    for gi=1:3
+        if e(gi)>1e-14 && e(gi+1)>1e-14
+            r(gi)=log(e(gi)/e(gi+1))/log(dxs(gi)/dxs(gi+1));
+        end
+    end
+    fprintf('  %-12s: %.2f | %.2f | %.2f\n', nm, r(1), r(2), r(3));
+end
+
+%% ================================================================
+%% 7.  TEST C & D: RIEMANN PROBLEMS
+%% ================================================================
+fprintf('\n=== Tests C & D: Riemann problems ===\n');
+Nx_rp = 1500; dx_rp = (b_dom-a_dom)/Nx_rp;
+x_rp  = a_dom + (0.5:Nx_rp-0.5)*dx_rp;
+xmid  = 0.5*(a_dom+b_dom);
+p_ns2 = p; p_ns2.T21=0; p_ns2.T12=0;
+
+% Test C: shock (uL=20, uR=70)
+u1C0 = p.uL_C*(x_rp<xmid) + p.uR_C*(x_rp>=xmid);
+u2C0 = 40*ones(1,Nx_rp);
+bcC  = struct('u1L',p.uL_C,'u1R',p.uR_C,'u2L',40.0,'u2R',40.0);
+
+res_C = struct();
+for k=1:length(SCHEMES)
+    nm=SCHEMES{k};
+    [u1f,u2f,~,~]=run_scheme(nm,u1C0,u2C0,dx_rp,90.0,'static',p_ns2);
+    res_C.(nm)=struct('u1',u1f,'u2',u2f);
+end
+
+% Shock position and width
+fprintf('\nShock position (t=45s, t=90s):\n');
+for T_r=[45,90]
+    xs_anal = 5.0 + p.sRH*T_r;
+    for k=1:length(SCHEMES)
+        nm=SCHEMES{k};
+        [u1t,~,~,~]=run_scheme(nm,u1C0,u2C0,dx_rp,T_r,'static',p_ns2);
+        thr = p.uL_C + 0.5*(p.uR_C-p.uL_C);
+        idx = find(u1t>thr,1,'first');
+        xs_num = x_rp(idx);
+        if T_r==45
+            fprintf('  t=45 %-12s: xs=%.4f anal=%.4f err=%.4f\n', nm, xs_num, xs_anal, abs(xs_num-xs_anal));
+        end
+    end
+end
+
+% Shock widths
+fprintf('\nShock widths at t=45s (Nx=1500):\n');
+for k=1:length(SCHEMES)
+    nm=SCHEMES{k};
+    [u1t,~,~,~]=run_scheme(nm,u1C0,u2C0,dx_rp,45,'static',p_ns2);
+    lo=p.uL_C+0.1*(p.uR_C-p.uL_C); hi=p.uL_C+0.9*(p.uR_C-p.uL_C);
+    w=sum(u1t>lo & u1t<hi);
+    fprintf('  %-12s: %d cells\n', nm, w);
+end
+
+% Test D: rarefaction (uL=70, uR=20)
+u1D0 = p.uR_C*(x_rp<xmid) + p.uL_C*(x_rp>=xmid);
+u2D0 = 40*ones(1,Nx_rp);
+res_D = struct();
+for k=1:length(SCHEMES)
+    nm=SCHEMES{k};
+    [u1f,u2f,~,~]=run_scheme(nm,u1D0,u2D0,dx_rp,90.0,'static',p_ns2);
+    res_D.(nm)=struct('u1',u1f,'u2',u2f);
+end
+
+%% ================================================================
+%% 8.  LW GIBBS OSCILLATION ANALYSIS
+%% ================================================================
+fprintf('\n=== LW Gibbs oscillation analysis ===\n');
+gibbs_Nx = [200, 400, 800, 1500];
+for gi = 1:length(gibbs_Nx)
+    Ng=gibbs_Nx(gi); dxg=(b_dom-a_dom)/Ng;
+    xg=a_dom+(0.5:Ng-0.5)*dxg;
+    u1g0=p.uL_C*(xg<xmid)+p.uR_C*(xg>=xmid); u2g0=40*ones(1,Ng);
+    [u1g,~,~,~]=run_scheme('LW',u1g0,u2g0,dxg,45,'static',p_ns2);
+    over=max(0,max(u1g)-p.uR_C); under=max(0,p.uL_C-min(u1g)); amp=max(over,under);
+    fprintf('  Nx=%4d: over=%.3f under=%.3f amp=%.3f\n', Ng, over, under, amp);
+end
+
+%% ================================================================
+%% 9.  TV, EQUILIBRIUM RATIO, AND ERROR NORMS
+%% ================================================================
+fprintf('\n=== TV, equilibrium ratio, error norms ===\n');
+fprintf('  Reference WENO5 Nx=2000... ');
+[~,u1A_0,u2A_0]=make_ic(1000,a_dom,b_dom);  % get IC for Nx=1000
+Nx2k=2000; dx2k=(b_dom-a_dom)/Nx2k; [~,u1r2,u2r2]=make_ic(Nx2k,a_dom,b_dom);
+[u1_ref2,u2_ref2,~,~]=run_scheme('WENO5',u1r2,u2r2,dx2k,T_end_A,'tvbc',p);
+x_ref2=a_dom+(0.5:Nx2k-0.5)*(b_dom-a_dom)/Nx2k;
+fprintf('done\n');
+
+for k=1:length(SCHEMES)
+    nm=SCHEMES{k};
+    u1f=res_A.(nm).u1; u2f=res_A.(nm).u2;
+    tv1=sum(abs(diff(u1f))); tv2=sum(abs(diff(u2f)));
+    pts=[2,4,6,8]; ratios=zeros(1,4);
+    for pi=1:4, idx=find(x_A>=pts(pi),1); ratios(pi)=u1f(idx)/max(u2f(idx),1e-6); end
+    u1rg=interp1(x_ref2,u1_ref2,x_A,'linear');
+    u2rg=interp1(x_ref2,u2_ref2,x_A,'linear');
+    e1=u1f-u1rg; e2=u2f-u2rg;
+    L1_1=mean(abs(e1)); Linf_1=max(abs(e1)); L1_2=mean(abs(e2));
+    fprintf('  %-12s: TV1=%.2f ratio=%.4f L1=%.4f Linf=%.4f\n', nm, tv1, mean(ratios), L1_1, Linf_1);
+end
+
+%% ================================================================
+%% 10.  FIGURES
+%% ================================================================
+fprintf('\n=== Generating figures ===\n');
+cols = lines(7);
+lss  = {'-','--','-.',':',[0 1 0 0 1],'-','--'};
+lbs  = {'Upwind','Lax--Friedrichs','Lax--Wendroff','Godunov','MUSCL','WENO5','Hybrid'};
+
+% Figure 1: All schemes, main simulation
+figure('Name','Fig1: Final Density','Position',[50 50 1200 480]);
+for sp=1:2
+    subplot(1,2,sp); hold on; grid on;
+    for k=1:7
+        nm=SCHEMES{k};
+        if sp==1, y=res_A.(nm).u1; else, y=res_A.(nm).u2; end
+        plot(x_A, y, 'Color',cols(k,:),'LineWidth',1.8,'LineStyle',lss{k},'DisplayName',lbs{k});
+    end
+    xlabel('x (km)','FontSize',12); ylabel('Density (veh/km)','FontSize',12);
+    if sp==1, title('Lane 1, t=90 s','FontSize',12); else, title('Lane 2, t=90 s','FontSize',12); end
+    legend('Location','best','FontSize',8,'NumColumns',2);
+    yline(p.u1s,'k:','LineWidth',1.5,'DisplayName','u_{k,s}=91.92');
+    ylim([0,100]);
+end
+sgtitle('Two-Lane Drake (u_{max}=130 veh/km) — All Seven Schemes, t=90 s','FontWeight','bold');
+saveas(gcf,'fig1_130.png');
+
+% Figure 2: Convergence
+figure('Name','Fig2: Convergence','Position',[50 50 1100 460]);
+dxs_c = (b_dom-a_dom)./grids;
+for sp=1:2
+    subplot(1,2,sp); hold on; grid on; set(gca,'XScale','log','YScale','log');
+    for k=1:7
+        nm=SCHEMES{k};
+        if sp==1, ev=conv_B.(nm).e1; else, ev=conv_B.(nm).e2; end
+        plot(dxs_c,ev,'o-','Color',cols(k,:),'LineWidth',1.8,'LineStyle',lss{k},'DisplayName',lbs{k});
+    end
+    d_r=logspace(-2,-0.5,50);
+    plot(d_r,0.5*d_r,'k:','LineWidth',1.5,'DisplayName','p=1');
+    plot(d_r,5*d_r.^2,'k--','LineWidth',1.5,'DisplayName','p=2');
+    plot(d_r,50*d_r.^5,'k-.','LineWidth',1.5,'DisplayName','p=5');
+    xlabel('\Delta x (km)','FontSize',12); ylabel('L^1 error (veh/km)','FontSize',12);
+    if sp==1, title('Lane 1 — periodic, T=0.5 s','FontSize',11);
+    else,     title('Lane 2 — periodic, T=0.5 s','FontSize',11); end
+    legend('Location','best','FontSize',7,'NumColumns',2);
+end
+sgtitle('L^1 Convergence (u_{max}=130 veh/km, Smooth Periodic)','FontWeight','bold');
+saveas(gcf,'fig5_130.png');
+
+% Figure 3: Shock resolution (zoom)
+xs90 = 5.0 + p.sRH*90.0;
+figure('Name','Fig3: Shock Resolution','Position',[50 50 1200 480]);
+for sp=1:2
+    subplot(1,2,sp); hold on; grid on;
+    for k=1:7
+        nm=SCHEMES{k};
+        if sp==1, y=res_C.(nm).u1; else, y=res_C.(nm).u2; end
+        plot(x_rp,y,'Color',cols(k,:),'LineWidth',1.8,'LineStyle',lss{k},'DisplayName',lbs{k});
+    end
+    xline(xs90,'k:','LineWidth',1.5,'DisplayName','Anal. x_s');
+    xlim([xs90-1, xs90+1]); ylim([0,80]);
+    xlabel('x (km)','FontSize',12); ylabel('Density (veh/km)','FontSize',12);
+    if sp==1, title(sprintf('Lane 1 Shock (u_L=%g, u_R=%g), t=90s',p.uL_C,p.uR_C),'FontSize',11);
+    else,     title('Lane 2 (uniform)','FontSize',11); end
+    legend('Location','best','FontSize',8);
+end
+sgtitle('Shock Resolution (u_{max}=130 veh/km)','FontWeight','bold');
+saveas(gcf,'fig3_130.png');
+
+% Figure 4: Rarefaction
+figure('Name','Fig4: Rarefaction','Position',[50 50 1200 480]);
+for sp=1:2
+    subplot(1,2,sp); hold on; grid on;
+    for k=1:7
+        nm=SCHEMES{k};
+        if sp==1, y=res_D.(nm).u1; else, y=res_D.(nm).u2; end
+        plot(x_rp,y,'Color',cols(k,:),'LineWidth',1.8,'LineStyle',lss{k},'DisplayName',lbs{k});
+    end
+    xlabel('x (km)','FontSize',12); ylabel('Density (veh/km)','FontSize',12);
+    if sp==1, title('Lane 1 Rarefaction, t=90 s'); else, title('Lane 2'); end
+    legend('Location','best','FontSize',8);
+end
+sgtitle('Rarefaction Fan (u_{max}=130 veh/km)','FontWeight','bold');
+saveas(gcf,'fig4_130.png');
+
+% Figure 5: Velocity
+figure('Name','Fig5: Velocity','Position',[50 50 1200 480]);
+for sp=1:2
+    subplot(1,2,sp); hold on; grid on;
+    for k=1:7
+        nm=SCHEMES{k};
+        if sp==1, y=res_A.(nm).v1; else, y=res_A.(nm).v2; end
+        plot(x_A,y,'Color',cols(k,:),'LineWidth',1.8,'LineStyle',lss{k},'DisplayName',lbs{k});
+    end
+    xlabel('x (km)','FontSize',12); ylabel('Velocity (km/h)','FontSize',12);
+    ylim([50,62]);
+    if sp==1, title('Lane 1 velocity, t=90 s'); else, title('Lane 2 velocity, t=90 s'); end
+    legend('Location','best','FontSize',8,'NumColumns',2);
+end
+sgtitle('Velocity Profiles (u_{max}=130 veh/km, t=90 s)','FontWeight','bold');
+saveas(gcf,'fig7_130.png');
+
+% Figure 6: LW Gibbs analysis
+figure('Name','Fig6: LW Gibbs','Position',[50 50 1200 480]);
+gcols=viridis(4);
+subplot(1,2,1); hold on; grid on;
+xs45=5.0+p.sRH*45.0;
+for gi=1:4
+    Ng=gibbs_Nx(gi); dxg=(b_dom-a_dom)/Ng;
+    xg=a_dom+(0.5:Ng-0.5)*dxg;
+    u1g0=p.uL_C*(xg<xmid)+p.uR_C*(xg>=xmid); u2g0=40*ones(1,Ng);
+    [u1g,~,~,~]=run_scheme('LW',u1g0,u2g0,dxg,45,'static',p_ns2);
+    plot(xg,u1g,'Color',gcols(gi,:),'LineWidth',1.8,'DisplayName',sprintf('N_x=%d',Ng));
+end
+xline(xs45,'k:','LineWidth',1.5); yline(p.uR_C,'k--','LineWidth',1); yline(p.uL_C,'k--','LineWidth',1);
+xlim([xs45-0.5, xs45+0.5]); xlabel('x (km)'); ylabel('Density (veh/km)');
+title('LW Gibbs oscillations (t=45 s)'); legend('FontSize',9);
+
+subplot(1,2,2); hold on; grid on; set(gca,'XScale','log','YScale','log');
+amp_v = zeros(1,4);
+for gi=1:4
+    Ng=gibbs_Nx(gi); dxg=(b_dom-a_dom)/Ng;
+    xg=a_dom+(0.5:Ng-0.5)*dxg;
+    u1g0=p.uL_C*(xg<xmid)+p.uR_C*(xg>=xmid); u2g0=40*ones(1,Ng);
+    [u1g,~,~,~]=run_scheme('LW',u1g0,u2g0,dxg,45,'static',p_ns2);
+    amp_v(gi)=max(max(0,max(u1g)-p.uR_C), max(0,p.uL_C-min(u1g)));
+end
+dxg_v=(b_dom-a_dom)./gibbs_Nx;
+loglog(dxg_v,amp_v,'rs-','LineWidth',2,'MarkerSize',10,'DisplayName','LW amplitude');
+d_r2=logspace(-2,-0.5,30);
+loglog(d_r2,3*d_r2,'k:','LineWidth',1.5,'DisplayName','p=1');
+loglog(d_r2,15*d_r2.^2,'k--','LineWidth',1.5,'DisplayName','p=2');
+xlabel('\Delta x (km)'); ylabel('Amplitude (veh/km)'); legend('FontSize',10);
+title('Gibbs amplitude vs \Delta x');
+sgtitle('Lax--Wendroff Gibbs Analysis (u_{max}=130 veh/km)','FontWeight','bold');
+saveas(gcf,'fig9_130.png');
+
+fprintf('\n=== All complete. Variables: res_A, conv_B, res_C, res_D ===\n');
+fprintf('=== Figures saved: fig1_130.png, fig3-5_130.png, fig7_130.png, fig9_130.png ===\n');
